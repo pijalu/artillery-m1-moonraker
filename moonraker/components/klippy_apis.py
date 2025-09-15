@@ -5,6 +5,7 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
 from __future__ import annotations
+import logging
 from ..utils import Sentinel
 from ..common import WebRequest, APITransport, RequestType
 
@@ -23,7 +24,8 @@ from typing import (
 )
 if TYPE_CHECKING:
     from ..confighelper import ConfigHelper
-    from ..klippy_connection import KlippyConnection as Klippy
+    from ..common import UserInfo
+    from .klippy_connection import KlippyConnection as Klippy
     Subscription = Dict[str, Optional[List[Any]]]
     SubCallback = Callable[[Dict[str, Dict[str, Any]], float], Optional[Coroutine]]
     _T = TypeVar("_T")
@@ -91,7 +93,8 @@ class KlippyAPI(APITransport):
 
     async def _gcode_start_print(self, web_request: WebRequest) -> str:
         filename: str = web_request.get_str('filename')
-        return await self.start_print(filename)
+        user = web_request.get_current_user()
+        return await self.start_print(filename, user=user)
 
     async def _gcode_diy_start_print(self, web_request: WebRequest) -> Dict[str, Any]:
         filename: str = web_request.get_str('filename')
@@ -130,12 +133,15 @@ class KlippyAPI(APITransport):
         return result
 
     async def start_print(
-        self, filename: str, wait_klippy_started: bool = False
+        self,
+        filename: str,
+        wait_klippy_started: bool = False,
+        user: Optional[UserInfo] = None
     ) -> str:
         # WARNING: Do not call this method from within the following
         # event handlers when "wait_klippy_started" is set to True:
         # klippy_identified, klippy_started, klippy_ready, klippy_disconnect
-        # Doing so will result in "wait_started" blocking for the specifed
+        # Doing so will result in "wait_started" blocking for the specified
         # timeout (default 20s) and returning False.
         # XXX - validate that file is on disk
         if filename[0] == '/':
@@ -145,7 +151,10 @@ class KlippyAPI(APITransport):
         script = f'SDCARD_PRINT_FILE FILENAME="{filename}"'
         if wait_klippy_started:
             await self.klippy.wait_started()
-        return await self.run_gcode(script)
+        logging.info(f"Requesting Job Start, filename = {filename}")
+        ret = await self.run_gcode(script)
+        self.server.send_event("klippy_apis:job_start_complete", user)
+        return ret
     async def diy_start_print(
         self, filename: str, gcode_macro_A: str, wait_klippy_started: bool = False
     ) -> str:
@@ -168,6 +177,7 @@ class KlippyAPI(APITransport):
         self, default: Union[Sentinel, _T] = Sentinel.MISSING
     ) -> Union[_T, str]:
         self.server.send_event("klippy_apis:pause_requested")
+        logging.info("Requesting job pause...")
         return await self._send_klippy_request(
             "pause_resume/pause", {}, default)
 
@@ -175,6 +185,7 @@ class KlippyAPI(APITransport):
         self, default: Union[Sentinel, _T] = Sentinel.MISSING
     ) -> Union[_T, str]:
         self.server.send_event("klippy_apis:resume_requested")
+        logging.info("Requesting job resume...")
         return await self._send_klippy_request(
             "pause_resume/resume", {}, default)
 
@@ -182,6 +193,7 @@ class KlippyAPI(APITransport):
         self, default: Union[Sentinel, _T] = Sentinel.MISSING
     ) -> Union[_T, str]:
         self.server.send_event("klippy_apis:cancel_requested")
+        logging.info("Requesting job cancel...")
         return await self._send_klippy_request(
             "pause_resume/cancel", {}, default)
 
@@ -191,7 +203,7 @@ class KlippyAPI(APITransport):
         # WARNING: Do not call this method from within the following
         # event handlers when "wait_klippy_started" is set to True:
         # klippy_identified, klippy_started, klippy_ready, klippy_disconnect
-        # Doing so will result in "wait_started" blocking for the specifed
+        # Doing so will result in "wait_started" blocking for the specified
         # timeout (default 20s) and returning False.
         if wait_klippy_started:
             await self.klippy.wait_started()
@@ -279,12 +291,15 @@ class KlippyAPI(APITransport):
         objects: Mapping[str, Optional[List[str]]],
         transport: APITransport,
         default: Union[Sentinel, _T] = Sentinel.MISSING,
+        full_response: bool = False
     ) -> Union[_T, Dict[str, Any]]:
         params = {"objects": dict(objects)}
         result = await self._send_klippy_request(
             SUBSCRIPTION_ENDPOINT, params, default, transport
         )
         if isinstance(result, dict) and "status" in result:
+            if full_response:
+                return result
             return result["status"]
         if default is not Sentinel.MISSING:
             return default

@@ -15,7 +15,7 @@ import copy
 import logging
 from io import StringIO
 from .utils import Sentinel
-from .components.template import JinjaTemplate
+from .common import RenderableTemplate
 
 # Annotation imports
 from typing import (
@@ -131,7 +131,7 @@ class ConfigHelper:
                     minval: Optional[Union[int, float]] = None,
                     maxval: Optional[Union[int, float]] = None,
                     deprecate: bool = False
-                    ) -> _T:
+                    ) -> Any:
         section = self.section
         warn_fallback = False
         if (
@@ -158,7 +158,7 @@ class ConfigHelper:
             if deprecate:
                 self.server.add_warning(
                     f"[{self.section}]: Option '{option}' is "
-                    "deprecated, see the configuration documention "
+                    "deprecated, see the configuration documentation "
                     f"at {DOCS_URL}/configuration/")
             if warn_fallback:
                 help = f"{DOCS_URL}/configuration/#option-moved-deprecations"
@@ -167,13 +167,14 @@ class ConfigHelper:
                     f"to section [{self.section}].  Please correct your "
                     f"configuration, see {help} for detailed documentation."
                 )
-            self._check_option(option, val, above, below, minval, maxval)
+            if isinstance(val, (int, float)):
+                self._check_option(option, val, above, below, minval, maxval)
         if option not in self.parsed[section]:
             if (
                 val is None or
                 isinstance(val, (int, float, bool, str, dict, list))
             ):
-                self.parsed[section][option] = val
+                self.parsed[section][option] = copy.deepcopy(val)
             else:
                 # If the item cannot be encoded to json serialize to a string
                 self.parsed[section][option] = str(val)
@@ -247,6 +248,31 @@ class ConfigHelper:
         return self._get_option(
             self.config.getfloat, option, default,
             above, below, minval, maxval, deprecate)
+
+    def getchoice(
+        self,
+        option: str,
+        choices: Union[Dict[str, _T], List[_T]],
+        default_key: Union[Sentinel, str] = Sentinel.MISSING,
+        force_lowercase: bool = False,
+        deprecate: bool = False
+    ) -> _T:
+        result: str = self._get_option(
+            self.config.get, option, default_key, deprecate=deprecate
+        )
+        if force_lowercase:
+            result = result.lower()
+        if result not in choices:
+            items = list(choices.keys()) if isinstance(choices, dict) else choices
+            raise ConfigError(
+                f"Section [{self.section}], Option '{option}: Value "
+                f"{result} is not a vailid choice.  Must be one of the "
+                f"following {items}"
+            )
+        if isinstance(choices, dict):
+            return choices[result]
+        else:
+            return result  # type: ignore
 
     def getlists(self,
                  option: str,
@@ -408,19 +434,18 @@ class ConfigHelper:
                     default: Union[Sentinel, _T] = Sentinel.MISSING,
                     is_async: bool = False,
                     deprecate: bool = False
-                    ) -> Union[JinjaTemplate, _T]:
+                    ) -> Union[RenderableTemplate, _T]:
         try:
-            template: TemplateFactory
-            template = self.server.load_component(self, 'template')
+            template: TemplateFactory = self.server.load_component(self, 'template')
         except Exception:
             raise ConfigError(
-                f"Section [{self.section}], option '{option}', "
-                "Template Component not available")
+                f"Section [{self.section}], option '{option}': "
+                "Failed to load 'template' component."
+            )
 
-        def gettemplate_wrapper(sec: str, opt: str) -> JinjaTemplate:
+        def gettemplate_wrapper(sec: str, opt: str) -> RenderableTemplate:
             val = self.config.get(sec, opt)
             return template.create_template(val.strip(), is_async)
-
         return self._get_option(gettemplate_wrapper, option, default,
                                 deprecate=deprecate)
 
@@ -429,7 +454,7 @@ class ConfigHelper:
                       default: Union[Sentinel, str] = Sentinel.MISSING,
                       is_async: bool = False,
                       deprecate: bool = False
-                      ) -> JinjaTemplate:
+                      ) -> RenderableTemplate:
         val = self.gettemplate(option, default, is_async, deprecate)
         if isinstance(val, str):
             template: TemplateFactory
@@ -443,7 +468,7 @@ class ConfigHelper:
                 deprecate: bool = False
                 ) -> Union[pathlib.Path, _T]:
         val = self.gettemplate(option, default, deprecate=deprecate)
-        if isinstance(val, JinjaTemplate):
+        if isinstance(val, RenderableTemplate):
             ctx = {"data_path": self.server.get_app_args()["data_path"]}
             strpath = val.render(ctx)
             return pathlib.Path(strpath).expanduser().resolve()
@@ -506,7 +531,7 @@ class ConfigHelper:
 
     def create_backup(self) -> None:
         cfg_path = self.server.get_app_args()["config_file"]
-        cfg = pathlib.Path(cfg_path).expanduser().resolve()
+        cfg = pathlib.Path(cfg_path).expanduser()
         backup = cfg.parent.joinpath(f".{cfg.name}.bkp")
         backup_fp: Optional[TextIO] = None
         try:
@@ -1083,7 +1108,10 @@ class FileSourceWrapper(ConfigSourceWrapper):
 def get_configuration(
     server: Server, app_args: Dict[str, Any]
 ) -> ConfigHelper:
-    start_path = pathlib.Path(app_args['config_file']).expanduser().resolve()
+    cfg_file = app_args["config_file"]
+    if app_args["is_backup_config"]:
+        cfg_file = app_args["backup_config"]
+    start_path = pathlib.Path(cfg_file).expanduser().absolute()
     source = FileSourceWrapper(server)
     source.read_file(start_path)
     if not source.config.has_section('server'):
@@ -1091,7 +1119,7 @@ def get_configuration(
     return ConfigHelper(server, source, 'server', {})
 
 def find_config_backup(cfg_path: str) -> Optional[str]:
-    cfg = pathlib.Path(cfg_path).expanduser().resolve()
+    cfg = pathlib.Path(cfg_path).expanduser()
     backup = cfg.parent.joinpath(f".{cfg.name}.bkp")
     if backup.is_file():
         return str(backup)

@@ -29,18 +29,15 @@ if TYPE_CHECKING:
     from ..dbus_manager import DbusManager
     from ..machine import Machine
     from .update_manager import CommandHelper
-    from dbus_next import Variant
-    from dbus_next.aio import ProxyInterface
+    from dbus_fast import Variant
+    from dbus_fast.aio import ProxyInterface
     JsonType = Union[List[Any], Dict[str, Any]]
 
 
 class PackageDeploy(BaseDeploy):
-    def __init__(self,
-                 config: ConfigHelper,
-                 cmd_helper: CommandHelper
-                 ) -> None:
-        super().__init__(config, cmd_helper, "system", "", "")
-        cmd_helper.set_package_updater(self)
+    def __init__(self, config: ConfigHelper) -> None:
+        super().__init__(config, "system", "", "")
+        self.cmd_helper.set_package_updater(self)
         self.use_packagekit = config.getboolean("enable_packagekit", True)
         self.available_packages: List[str] = []
 
@@ -74,7 +71,7 @@ class PackageDeploy(BaseDeploy):
                 self.log_info("PackageDeploy: Using APT CLI Provider")
                 self.prefix = "Package Manager APT: "
                 provider = fallback
-        self.provider = provider
+        self.provider = provider  # type: ignore
         return storage
 
     async def _get_fallback_provider(self) -> Optional[BasePackageProvider]:
@@ -148,8 +145,10 @@ class PackageDeploy(BaseDeploy):
 
     def get_update_status(self) -> Dict[str, Any]:
         return {
-            'package_count': len(self.available_packages),
-            'package_list': self.available_packages
+            "name": self.name,
+            "configured_type": "system",
+            "package_count": len(self.available_packages),
+            "package_list": self.available_packages
         }
 
 class BasePackageProvider:
@@ -183,8 +182,8 @@ class AptCliProvider(BasePackageProvider):
             f"{self.APT_CMD} update", timeout=600., notify=notify)
 
     async def get_packages(self) -> List[str]:
-        res = await self.cmd_helper.run_cmd_with_response(
-            "apt list --upgradable", timeout=60.)
+        shell_cmd = self.cmd_helper.get_shell_command()
+        res = await shell_cmd.exec_cmd("apt list --upgradable", timeout=60.)
         pkg_list = [p.strip() for p in res.split("\n") if p.strip()]
         if pkg_list:
             pkg_list = pkg_list[2:]
@@ -195,7 +194,8 @@ class AptCliProvider(BasePackageProvider):
         self.cmd_helper.notify_update_response("Resolving packages...")
         search_regex = "|".join([f"^{pkg}$" for pkg in package_list])
         cmd = f"apt-cache search --names-only \"{search_regex}\""
-        ret = await self.cmd_helper.run_cmd_with_response(cmd, timeout=600.)
+        shell_cmd = self.cmd_helper.get_shell_command()
+        ret = await shell_cmd.exec_cmd(cmd, timeout=600.)
         resolved = [
             pkg.strip().split()[0] for pkg in ret.split("\n") if pkg.strip()
         ]
@@ -217,7 +217,7 @@ class AptCliProvider(BasePackageProvider):
         pkgs = " ".join(resolved)
         await self.cmd_helper.run_cmd(
             f"{self.APT_CMD} install --yes {pkgs}", timeout=timeout,
-            retries=retries, notify=notify)
+            attempts=retries, notify=notify)
 
     async def upgrade_system(self) -> None:
         await self.cmd_helper.run_cmd(
@@ -245,7 +245,7 @@ class PackageKitProvider(BasePackageProvider):
             "org.freedesktop.packagekit.system-update",
             "The Update Manager will fail to update packages"
         )
-        # Fetch the PackageKit DBus Inteface
+        # Fetch the PackageKit DBus Interface
         self.pkgkit = await self.dbus_mgr.get_interface(
             "org.freedesktop.PackageKit",
             "/org/freedesktop/PackageKit",

@@ -12,9 +12,9 @@ import logging
 import getpass
 import asyncio
 import pathlib
-from .utils import ServerError, get_unix_peer_credentials
-from .utils import json_wrapper as jsonw
-from .common import KlippyState, RequestType
+from ..utils import ServerError, get_unix_peer_credentials
+from ..utils import json_wrapper as jsonw
+from ..common import KlippyState, RequestType
 
 # Annotation imports
 from typing import (
@@ -31,14 +31,13 @@ from typing import (
     Union
 )
 if TYPE_CHECKING:
-    from .server import Server
-    from .common import WebRequest, APITransport, BaseRemoteConnection
-    from .confighelper import ConfigHelper
-    from .components.klippy_apis import KlippyAPI
-    from .components.file_manager.file_manager import FileManager
-    from .components.machine import Machine
-    from .components.job_state import JobState
-    from .components.database import MoonrakerDatabase as Database
+    from ..common import WebRequest, APITransport, BaseRemoteConnection
+    from ..confighelper import ConfigHelper
+    from .klippy_apis import KlippyAPI
+    from .file_manager.file_manager import FileManager
+    from .machine import Machine
+    from .job_state import JobState
+    from .database import MoonrakerDatabase as Database
     FlexCallback = Callable[..., Optional[Coroutine]]
     Subscription = Dict[str, Optional[List[str]]]
 
@@ -50,16 +49,26 @@ RESERVED_ENDPOINTS = [
     "register_remote_method",
 ]
 
+# Items to exclude from the subscription cache.  They never change and can be
+# quite large.
+CACHE_EXCLUSIONS = {
+    "configfile": ["config", "settings"]
+}
+
 INIT_TIME = .25
 LOG_ATTEMPT_INTERVAL = int(2. / INIT_TIME + .5)
 MAX_LOG_ATTEMPTS = 10 * LOG_ATTEMPT_INTERVAL
 UNIX_BUFFER_LIMIT = 20 * 1024 * 1024
 SVC_INFO_KEY = "klippy_connection.service_info"
+SRC_PATH_KEY = "klippy_connection.path"
+PY_EXEC_KEY = "klippy_connection.executable"
 
 class KlippyConnection:
-    def __init__(self, server: Server) -> None:
-        self.server = server
-        self.uds_address = pathlib.Path("/tmp/klippy_uds")
+    def __init__(self, config: ConfigHelper) -> None:
+        self.server = config.get_server()
+        self.uds_address = config.getpath(
+            "klippy_uds_address", pathlib.Path("/tmp/klippy_uds")
+        )
         self.writer: Optional[asyncio.StreamWriter] = None
         self.connection_mutex: asyncio.Lock = asyncio.Lock()
         self.event_loop = self.server.get_event_loop()
@@ -77,12 +86,14 @@ class KlippyConnection:
         self._missing_reqs: Set[str] = set()
         self._peer_cred: Dict[str, int] = {}
         self._service_info: Dict[str, Any] = {}
+        self._path = pathlib.Path("~/klipper").expanduser()
+        self._executable = pathlib.Path("~/klippy-env/bin/python").expanduser()
         self.init_attempts: int = 0
         self._state: KlippyState = KlippyState.DISCONNECTED
         self._state.set_message("Klippy Disconnected")
         self.subscriptions: Dict[APITransport, Subscription] = {}
         self.subscription_cache: Dict[str, Dict[str, Any]] = {}
-        # Setup remote methods accessable to Klippy.  Note that all
+        # Setup remote methods accessible to Klippy.  Note that all
         # registered remote methods should be of the notification type,
         # they do not return a response to Klippy after execution
         self.pending_requests: Dict[int, KlippyRequest] = {}
@@ -94,12 +105,6 @@ class KlippyConnection:
         self.register_remote_method(
             'process_status_update', self._process_status_update,
             need_klippy_reg=False)
-        self.server.register_component("klippy_connection", self)
-
-    def configure(self, config: ConfigHelper):
-        self.uds_address = config.getpath(
-            "klippy_uds_address", self.uds_address
-        )
 
     @property
     def klippy_apis(self) -> KlippyAPI:
@@ -137,10 +142,25 @@ class KlippyConnection:
         unit_name = svc_info.get("unit_name", "klipper.service")
         return unit_name.split(".", 1)[0]
 
+    @property
+    def path(self) -> pathlib.Path:
+        return self._path
+
+    @property
+    def executable(self) -> pathlib.Path:
+        return self._executable
+
+    def load_saved_state(self) -> None:
+        db: Database = self.server.lookup_component("database")
+        sync_provider = db.get_provider_wrapper()
+        kc_info: Dict[str, Any]
+        kc_info = sync_provider.get_item("moonraker", "klippy_connection", {})
+        self._path = pathlib.Path(kc_info.get("path", str(self._path)))
+        self._executable = pathlib.Path(kc_info.get("executable", str(self.executable)))
+        self._service_info = kc_info.get("service_info", {})
+
     async def component_init(self) -> None:
-        db: Database = self.server.lookup_component('database')
         machine: Machine = self.server.lookup_component("machine")
-        self._service_info = await db.get_item("moonraker", SVC_INFO_KEY, {})
         if self._service_info:
             machine.log_service_info(self._service_info)
 
@@ -265,7 +285,7 @@ class KlippyConnection:
             fut.set_result(self.is_connected())
             return fut
         self.connection_task = self.event_loop.create_task(self._do_connect())
-        return self.connection_task
+        return self.connection_task  # type: ignore
 
     async def _do_connect(self) -> bool:
         async with self.connection_mutex:
@@ -294,17 +314,8 @@ class KlippyConnection:
                 logging.info("Klippy Connection Established")
                 self.writer = writer
                 if self._get_peer_credentials(writer):
-                    machine: Machine = self.server.lookup_component("machine")
-                    provider = machine.get_system_provider()
-                    svc_info = await provider.extract_service_info(
-                        "klipper", self._peer_cred["process_id"]
-                    )
-                    if svc_info != self._service_info:
-                        db: Database = self.server.lookup_component('database')
-                        db.insert_item("moonraker", SVC_INFO_KEY, svc_info)
-                        self._service_info = svc_info
-                        machine.log_service_info(svc_info)
-            self.event_loop.create_task(self._read_stream(reader))
+                    await self._get_service_info(self._peer_cred["process_id"])
+                self.event_loop.create_task(self._read_stream(reader))
             return await self._init_klippy_connection()
 
     async def open_klippy_connection(
@@ -316,13 +327,40 @@ class KlippyConnection:
             str(self.uds_address), limit=UNIX_BUFFER_LIMIT)
 
     def _get_peer_credentials(self, writer: asyncio.StreamWriter) -> bool:
-        self._peer_cred = get_unix_peer_credentials(writer, "Klippy")
-        if not self._peer_cred:
+        peer_cred = get_unix_peer_credentials(writer, "Klippy")
+        if not peer_cred:
             return False
+        if peer_cred.get("process_id") == 1:
+            logging.debug("Klipper Unix Socket created via Systemd Socket Activation")
+            return False
+        self._peer_cred = peer_cred
         logging.debug(
             f"Klippy Connection: Received Peer Credentials: {self._peer_cred}"
         )
         return True
+
+    async def _get_service_info(self, process_id: int) -> None:
+        machine: Machine = self.server.lookup_component("machine")
+        provider = machine.get_system_provider()
+        svc_info = await provider.extract_service_info("klipper", process_id)
+        if svc_info != self._service_info:
+            db: Database = self.server.lookup_component('database')
+            db.insert_item("moonraker", SVC_INFO_KEY, svc_info)
+            self._service_info = svc_info
+            machine.log_service_info(svc_info)
+
+    def _save_path_info(self) -> None:
+        kpath = pathlib.Path(self._klippy_info["klipper_path"])
+        kexec = pathlib.Path(self._klippy_info["python_path"])
+        db: Database = self.server.lookup_component("database")
+        if kpath != self.path:
+            self._path = kpath
+            db.insert_item("moonraker", SRC_PATH_KEY, str(kpath))
+            logging.info(f"Updated Stored Klipper Source Path: {kpath}")
+        if kexec != self.executable:
+            self._executable = kexec
+            db.insert_item("moonraker", PY_EXEC_KEY, str(kexec))
+            logging.info(f"Updated Stored Klipper Python Path: {kexec}")
 
     async def _init_klippy_connection(self) -> bool:
         self._klippy_identified = False
@@ -392,6 +430,16 @@ class KlippyConnection:
             self._klipper_version = version
             msg = f"Klipper Version: {version}"
             self.server.add_log_rollover_item("klipper_version", msg)
+        klipper_pid: Optional[int] = result.get("process_id")
+        if klipper_pid is not None:
+            cur_pid: Optional[int] = self._peer_cred.get("process_id")
+            if cur_pid is None or klipper_pid != cur_pid:
+                self._peer_cred = dict(
+                    process_id=klipper_pid,
+                    group_id=result.get("group_id", -1),
+                    user_id=result.get("user_id", -1)
+                )
+                await self._get_service_info(klipper_pid)
         self._klippy_info = dict(result)
         state_message: str = self._state.message
         if "state_message" in self._klippy_info:
@@ -401,6 +449,7 @@ class KlippyConnection:
             return
         if send_id:
             self._klippy_identified = True
+            self._save_path_info()
             await self.server.send_event("server:klippy_identified")
             # Request initial endpoints to register info, emergency stop APIs
             await self._request_endpoints()
@@ -575,17 +624,9 @@ class KlippyConnection:
                 raise self.server.error(
                     "No connection associated with subscription request"
                 )
+            # if the connection has an existing subscription pop it off
+            self.subscriptions.pop(conn, None)
             requested_sub: Subscription = args.get('objects', {})
-            if self.server.is_verbose_enabled() and "configfile" in requested_sub:
-                cfg_sub = requested_sub["configfile"]
-                if (
-                    cfg_sub is None or "config" in cfg_sub or "settings" in cfg_sub
-                ):
-                    logging.debug(
-                        f"Detected 'configfile: {cfg_sub}' subscription.  The "
-                        "'config' and 'status' fields in this object do not change "
-                        "and substantially increase cache size."
-                    )
             all_subs: Subscription = dict(requested_sub)
             # Build the subscription request from a superset of all client subscriptions
             for sub in self.subscriptions.values():
@@ -617,7 +658,23 @@ class KlippyConnection:
                             continue
                         if value != cached_status[field_name]:
                             status_diff.setdefault(obj, {})[field_name] = value
-                self.subscription_cache[obj] = fields
+                if obj in CACHE_EXCLUSIONS:
+                    # Make a shallow copy so we can pop off fields we want to
+                    # exclude from the cache without modifying the return value
+                    fields_to_cache = dict(fields)
+                    removed: List[str] = []
+                    for excluded_field in CACHE_EXCLUSIONS[obj]:
+                        if excluded_field in fields_to_cache:
+                            removed.append(excluded_field)
+                            del fields_to_cache[excluded_field]
+                    if removed:
+                        logging.debug(
+                            "Removed excluded fields from subscription cache: "
+                            f"{obj}: {removed}"
+                        )
+                    self.subscription_cache[obj] = fields_to_cache
+                else:
+                    self.subscription_cache[obj] = fields
                 # Prune Response
                 if obj in requested_sub:
                     valid_fields = requested_sub[obj]
@@ -640,7 +697,8 @@ class KlippyConnection:
                 if obj_name not in all_status:
                     del self.subscription_cache[obj_name]
             result['status'] = pruned_status
-            self.subscriptions[conn] = requested_sub
+            if requested_sub:
+                self.subscriptions[conn] = requested_sub
             return result
 
     async def _request_standard(
@@ -789,3 +847,6 @@ class KlippyRequest:
             'method': self.rpc_method,
             'params': self.params
         }
+
+def load_component(config: ConfigHelper) -> KlippyConnection:
+    return KlippyConnection(config)

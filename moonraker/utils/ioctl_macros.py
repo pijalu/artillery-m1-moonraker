@@ -9,12 +9,12 @@ import ctypes
 from typing import Union, Type, TYPE_CHECKING
 
 """
-This module contains of Python port of the macros avaialble in
+This module contains a Python port of the macros available in
 "/include/uapi/asm-generic/ioctl.h" from the linux kernel.
 """
 
 if TYPE_CHECKING:
-    IOCParamSize = Union[int, str, Type[ctypes._SimpleCData]]
+    IOCParamSize = Union[int, str, Type[ctypes._CData]]
 
 _IOC_NRBITS = 8
 _IOC_TYPEBITS = 8

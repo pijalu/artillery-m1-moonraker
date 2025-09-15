@@ -64,6 +64,9 @@ class KlippyAPI(APITransport):
             "/printer/print/start", RequestType.POST, self._gcode_start_print
         )
         self.server.register_endpoint(
+            "/printer/print/diy_start", RequestType.POST, self._gcode_diy_start_print
+        )
+        self.server.register_endpoint(
             "/printer/restart", RequestType.POST, self._gcode_restart
         )
         self.server.register_endpoint(
@@ -89,6 +92,11 @@ class KlippyAPI(APITransport):
     async def _gcode_start_print(self, web_request: WebRequest) -> str:
         filename: str = web_request.get_str('filename')
         return await self.start_print(filename)
+
+    async def _gcode_diy_start_print(self, web_request: WebRequest) -> Dict[str, Any]:
+        filename: str = web_request.get_str('filename')
+        gcode_macro_A: str = web_request.get_str('gcode_macro_A')
+        return await self.diy_start_print(filename, gcode_macro_A)
 
     async def _gcode_restart(self, web_request: WebRequest) -> str:
         return await self.do_restart("RESTART")
@@ -135,6 +143,23 @@ class KlippyAPI(APITransport):
         # Escape existing double quotes in the file name
         filename = filename.replace("\"", "\\\"")
         script = f'SDCARD_PRINT_FILE FILENAME="{filename}"'
+        if wait_klippy_started:
+            await self.klippy.wait_started()
+        return await self.run_gcode(script)
+    async def diy_start_print(
+        self, filename: str, gcode_macro_A: str, wait_klippy_started: bool = False
+    ) -> str:
+        # WARNING: Do not call this method from within the following
+        # event handlers when "wait_klippy_started" is set to True:
+        # klippy_identified, klippy_started, klippy_ready, klippy_disconnect
+        # Doing so will result in "wait_started" blocking for the specifed
+        # timeout (default 20s) and returning False.
+        # XXX - validate that file is on disk
+        if filename[0] == '/':
+            filename = filename[1:]
+        # Escape existing double quotes in the file name
+        filename = filename.replace("\"", "\\\"")
+        script = f'DIY_START FILENAME="{filename}" GCODE_MACRO_A="{gcode_macro_A}"'
         if wait_klippy_started:
             await self.klippy.wait_started()
         return await self.run_gcode(script)

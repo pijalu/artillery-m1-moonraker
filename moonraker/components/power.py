@@ -10,6 +10,8 @@ import struct
 import socket
 import asyncio
 import time
+import json
+from pathlib import Path
 from urllib.parse import quote, urlencode
 from ..utils import json_wrapper as jsonw
 from ..common import RequestType, KlippyState
@@ -45,6 +47,7 @@ class PrinterPower:
         logging.info(f"Power component loading devices: {prefix_sections}")
         dev_types = {
             "gpio": GpioDevice,
+            "unix_gpio": UnixSocketDevice,
             "klipper_device": KlipperDevice,
             "tplink_smartplug": TPLinkSmartPlug,
             "tasmota": Tasmota,
@@ -562,6 +565,162 @@ class GpioDevice(PowerDevice):
             raise self.server.error(msg) from None
         self.state = state
         self._check_timer()
+
+    def _check_timer(self) -> None:
+        if self.state == "on" and self.timer is not None:
+            event_loop = self.server.get_event_loop()
+            power: PrinterPower = self.server.lookup_component("power")
+            self.timer_handle = event_loop.delay_callback(
+                self.timer, power.set_device_power, self.name, "off")
+
+    def close(self) -> None:
+        if self.timer_handle is not None:
+            self.timer_handle.cancel()
+            self.timer_handle = None
+
+class UnixSocketDevice(PowerDevice):
+    def __init__(self,
+                 config: ConfigHelper,
+                 initial_val: Optional[int] = None
+                 ) -> None:
+        super().__init__(config)
+        self.timer: Optional[float] = config.getfloat('timer', None)
+        if self.timer is not None and self.timer < 0.000001:
+            raise config.error(
+                f"Option 'timer' in section [{config.get_name()}] must "
+                "be above 0.0")
+        self.timer_handle: Optional[asyncio.TimerHandle] = None
+        
+        # Unix socket configuration
+        self.socket_path: str = config.get('socket_path')
+        self.timeout: float = config.getfloat('socket_timeout', 2.0)
+        self.buffer_size: int = config.getint('buffer_size', 4096)
+        
+        # Initialize state
+        self._last_state: str = "off"
+        self._socket_available: bool = False
+    
+    async def _check_socket_available(self) -> bool:
+        """Check if socket exists and is accessible."""
+        path = Path(self.socket_path)
+        if not path.exists():
+            logging.info(f"Unix socket path {self.socket_path} does not exist")
+            return False
+        if not path.is_socket():
+            logging.info(f"Path {self.socket_path} is not a socket")
+            return False
+        return True
+
+    async def _send_command(self, command: str) -> Dict[str, Any]:
+        """Send command to the Unix socket and return the response."""
+        if not await self._check_socket_available():
+            return {"error": "socket_not_available", "success": False}
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_unix_connection(self.socket_path),
+                timeout=self.timeout
+            )
+            
+            # Send command
+            writer.write(json.dumps({"command": command}).encode())
+            await writer.drain()
+            
+            # Read response
+            data = await asyncio.wait_for(
+                reader.read(self.buffer_size),
+                timeout=self.timeout
+            )
+            
+            writer.close()
+            await writer.wait_closed()
+            
+            return json.loads(data.decode())
+        except asyncio.TimeoutError:
+            logging.warning(f"Timeout communicating with Unix socket {self.socket_path}")
+            return {"error": "timeout", "success": False}
+        except Exception as e:
+            logging.warning(f"Error communicating with Unix socket {self.socket_path}: {str(e)}")
+            return {"error": str(e), "success": False}
+
+    async def init_state(self) -> None:
+        async with self.request_lock:
+            # If initial_state is not configured, query actual state from socket
+            if self.initial_state is None:
+                try:
+                    response = await self._send_command("get_state")
+                    if response.get("success", False):
+                        self.state = response.get("state", "off")
+                        self._last_state = self.state
+                    else:
+                        self.state = "error"
+                        logging.warning(f"Failed to get initial state from socket: {response.get('error', 'unknown')}")
+                except Exception as e:
+                    self.state = "error"
+                    logging.warning(f"Exception while getting initial state: {str(e)}")
+            else:
+                # Use configured initial state
+                target_state = "on" if self.initial_state else "off"
+                try:
+                    response = await self._send_command(target_state)
+                    if response.get("success", False):
+                        self.state = target_state
+                        self._last_state = target_state
+                    else:
+                        self.state = "error"
+                        logging.warning(f"Failed to set initial state: {response.get('error', 'unknown')}")
+                except Exception as e:
+                    self.state = "error"
+                    logging.warning(f"Exception while setting initial state: {str(e)}")
+
+            if self.state != "error":
+                await self.process_bound_services()
+            self.notify_power_changed()
+
+    async def refresh_status(self) -> None:
+        try:
+            response = await self._send_command("get_state")
+            if response.get("success", False):
+                self.state = response.get("state", "off")
+                self._last_state = self.state
+            else:
+                self.state = "error"
+                logging.warning(f"Failed to get initial state from socket: {response.get('error', 'unknown')}")
+        except Exception as e:
+            self.state = "error"
+            logging.warning(f"Exception while getting initial state: {str(e)}")
+
+    async def set_power(self, state: str) -> None:
+        if self.timer_handle is not None:
+            self.timer_handle.cancel()
+            self.timer_handle = None
+            
+        try:
+            # Send command to control module
+            response = await self._send_command(state)
+            
+            if not response.get("success", False):
+                error_msg = response.get("error", "Unknown error from socket server")
+                logging.warning(f"Failed to set power state: {error_msg}")
+                self.state = "error"
+                return
+                
+            self.state = state
+            self._last_state = state
+            self._check_timer()
+        except Exception as e:
+            self.state = "error"
+            logging.warning(f"Error setting power state: {str(e)}")
+
+    async def get_state(self) -> str:
+        """Query the current state of module."""
+        try:
+            response = await self._send_command("get_state")
+            if response.get("success", False):
+                return response.get("state", "error")
+            return "error"
+        except Exception as e:
+            logging.warning(f"Error getting state: {str(e)}")
+            return "error"
 
     def _check_timer(self) -> None:
         if self.state == "on" and self.timer is not None:

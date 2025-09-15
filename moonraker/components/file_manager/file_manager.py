@@ -802,9 +802,30 @@ class FileManager:
 
     def gen_temp_upload_path(self) -> str:
         loop_time = int(self.event_loop.get_loop_time())
-        return os.path.join(
-            tempfile.gettempdir(),
-            f"moonraker.upload-{loop_time}.mru")
+        custom_dir = "/home/mks/printer_data/gcodes/sda1/upload_tmp"
+        custom_dir_2 = "/home/mks/upload_tmp"
+        # 检查并创建目录（如果不存在）
+        if not os.path.exists(custom_dir):
+            try:
+                os.makedirs(custom_dir, exist_ok=True)  # 递归创建目录
+                logging.info(f"Created upload directory: {custom_dir}")
+            except Exception as e:
+                logging.error(
+                    f"Failed to create upload directory {custom_dir}: {str(e)}"
+                )
+                if not os.path.exists(custom_dir_2):
+                    try:
+                        os.makedirs(custom_dir_2, exist_ok=True)
+                        logging.info(f"Created upload directory: {custom_dir_2}")
+                    except Exception as e:
+                        logging.error(
+                            f"Failed to create upload directory {custom_dir_2}: {str(e)}"
+                        )
+                        # 失败时回退到系统临时目录
+                        return os.path.join(tempfile.gettempdir(),f"moonraker.upload-{loop_time}.mru")#实在不行，临时目录用会默认的
+                return os.path.join(custom_dir_2,f"moonraker.upload-{loop_time}.mru")#临时目录其次用/home/mks/upload_tmp
+        
+        return os.path.join(custom_dir,f"moonraker.upload-{loop_time}.mru")#临时目录优先用/home/mks/printer_data/gcodes/sda1/upload_tmp
 
     async def finalize_upload(self,
                               form_args: Dict[str, Any]
@@ -1923,12 +1944,13 @@ class InotifyObserver(BaseFileSystemObserver):
                 f"root '{existing_root}', cannot add watch to requested root "
                 f"'{root}'.  This indicates that the roots overlap."
             )
-            if self.enable_warn:
-                msg = f"file_manager: {msg}"
-                self.server.add_warning(msg)
-            else:
-                logging.info(msg)
-            raise self.server.error("Watch already exists")
+            # if self.enable_warn:
+            #     msg = f"file_manager: {msg}"
+            #     self.server.add_warning(msg)
+            # else:
+            logging.info(msg)
+            # raise self.server.error("Watch already exists")
+            return -2
         self.watched_nodes[watch] = node
         return watch
 

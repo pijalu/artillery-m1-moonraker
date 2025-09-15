@@ -20,6 +20,7 @@ import distro
 import tempfile
 import getpass
 import configparser
+import glob
 from ..confighelper import FileSourceWrapper
 from ..utils import source_info
 from ..utils import json_wrapper as jsonw
@@ -70,8 +71,8 @@ DEFAULT_ALLOWED_SERVICES = [
 CGROUP_PATH = "/proc/1/cgroup"
 SCHED_PATH = "/proc/1/sched"
 SYSTEMD_PATH = "/etc/systemd/system"
-SD_CID_PATH = "/sys/block/mmcblk0/device/cid"
-SD_CSD_PATH = "/sys/block/mmcblk0/device/csd"
+SD_CID_PATH = "/sys/block/mmcblk1/device/cid"
+SD_CSD_PATH = "/sys/block/mmcblk1/device/csd"
 SD_MFGRS = {
     '1b': "Samsung",
     '03': "Sandisk",
@@ -148,6 +149,9 @@ class Machine:
         )
         self.server.register_endpoint(
             "/machine/system_info", RequestType.GET, self._handle_sysinfo_request
+        )
+        self.server.register_endpoint(
+            "/machine/sdcard_info", RequestType.GET, self._handle_sd_info_request
         )
         self.server.register_endpoint(
             "/machine/sudo/info", RequestType.GET, self._handle_sudo_info
@@ -334,6 +338,11 @@ class Machine:
             "klipper": kconn.unit_name
         }
         return {"system_info": sys_info}
+    async def _handle_sd_info_request(self,
+                                      web_request: WebRequest
+                                      ) -> Dict[str, Any]:
+        sdcard_info = self._get_sdcard_info()
+        return {"sdcard_info": sdcard_info}
 
     async def _set_sudo_password(
         self, web_request: WebRequest
@@ -464,9 +473,28 @@ class Machine:
             timeout=timeout
         )
 
+    def find_sdcard_file(pattern, env_var=None):
+        # 优先从环境变量获取
+        if env_var:
+            path = os.environ.get(env_var)
+            if path and os.path.exists(path):
+                return path
+        # 自动检测，排除mmcblk0
+        candidates = glob.glob(pattern)
+        for path in candidates:
+            # 匹配 mmcblkN，且N不为0
+            match = re.search(r'mmcblk(\d+)', path)
+            if match and match.group(1) != '0' and os.path.exists(path):
+                return path
+        return None
     def _get_sdcard_info(self) -> Dict[str, Any]:
+        sd_cid_path = Machine.find_sdcard_file('/sys/block/mmcblk*/device/cid', SD_CID_PATH)
+        sd_csd_path = Machine.find_sdcard_file('/sys/block/mmcblk*/device/csd', SD_CSD_PATH)
         sd_info: Dict[str, Any] = {}
-        cid_file = pathlib.Path(SD_CID_PATH)
+        if not sd_cid_path or not sd_csd_path:
+            # No SDCard detected
+            return {}
+        cid_file = pathlib.Path(sd_cid_path)
         if not cid_file.exists():
             # No SDCard detected at mmcblk0
             return {}
@@ -489,7 +517,7 @@ class Machine:
             return {}
         sd_info['capacity'] = "Unknown"
         sd_info['total_bytes'] = 0
-        csd_file = pathlib.Path(SD_CSD_PATH)
+        csd_file = pathlib.Path(sd_csd_path)
         # Read CSD Register
         try:
             csd_reg = bytes.fromhex(csd_file.read_text().strip())

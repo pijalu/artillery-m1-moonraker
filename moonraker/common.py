@@ -707,7 +707,7 @@ class JsonRPC:
                 data = data.decode()
             msg = f"{transport_type} data not valid json: {data}"
             logging.exception(msg)
-            err = self.build_error(-32700, "Parse error")
+            err = self.build_error(-32700, "Parse error", transport=transport)
             return jsonw.dumps(err)
         if isinstance(obj, list):
             responses: List[Dict[str, Any]] = []
@@ -735,33 +735,33 @@ class JsonRPC:
         req_id: Optional[int] = obj.get('id', None)
         rpc_version: str = obj.get('jsonrpc', "")
         if rpc_version != "2.0":
-            return self.build_error(-32600, "Invalid Request", req_id)
+            return self.build_error(-32600, "Invalid Request", req_id, transport=transport)
         method_name = obj.get('method', Sentinel.MISSING)
         if method_name is Sentinel.MISSING:
             self.process_response(obj, transport)
             return None
         if not isinstance(method_name, str):
             return self.build_error(
-                -32600, "Invalid Request", req_id, method_name=str(method_name)
+                -32600, "Invalid Request", req_id, method_name=str(method_name), transport=transport
             )
         method_info = self.methods.get(method_name, None)
         if method_info is None:
             return self.build_error(
-                -32601, "Method not found", req_id, method_name=method_name
+                -32601, "Method not found", req_id, method_name=method_name, transport=transport
             )
         request_type, api_definition = method_info
         transport_type = transport.transport_type
         if transport_type not in api_definition.transports:
             return self.build_error(
                 -32601, f"Method not found for transport {transport_type.name}",
-                req_id, method_name=method_name
+                req_id, method_name=method_name, transport=transport
             )
         params: Dict[str, Any] = {}
         if 'params' in obj:
             params = obj['params']
             if not isinstance(params, dict):
                 return self.build_error(
-                    -32602, "Invalid params:", req_id, method_name=method_name
+                    -32602, "Invalid params:", req_id, method_name=method_name, transport=transport
                 )
         return await self.execute_method(
             method_name, request_type, api_definition, req_id, transport, params
@@ -808,7 +808,7 @@ class JsonRPC:
             )
         except TypeError as e:
             return self.build_error(
-                -32602, f"Invalid params:\n{e}", req_id, True, method_name
+                -32602, f"Invalid params:\n{e}", req_id, True, method_name, transport=transport
             )
         except ServerError as e:
             code = e.status_code
@@ -816,9 +816,9 @@ class JsonRPC:
                 code = -32601
             elif code == 401:
                 code = -32602
-            return self.build_error(code, str(e), req_id, True, method_name)
+            return self.build_error(code, str(e), req_id, True, method_name, transport=transport)
         except Exception as e:
-            return self.build_error(-31000, str(e), req_id, True, method_name)
+            return self.build_error(-31000, str(e), req_id, True, method_name, transport=transport)
 
         if req_id is None:
             return None
@@ -838,15 +838,25 @@ class JsonRPC:
         msg: str,
         req_id: Optional[int] = None,
         is_exc: bool = False,
-        method_name: str = ""
+        method_name: str = "",
+        transport: Optional[APITransport] = None  # 新增transport参数
     ) -> Dict[str, Any]:
+        # 获取客户端IP地址
+        ip_info = ""
+        if transport is not None and hasattr(transport, 'ip_addr') and transport.ip_addr is not None:
+            ip_info = f", Client IP: {transport.ip_addr}"
+        
+        # 构建带IP信息的日志消息
         if method_name:
             method_name = f"Requested Method: {method_name}, "
-        log_msg = f"JSON-RPC Request Error - {method_name}Code: {code}, Message: {msg}"
+        log_msg = (f"JSON-RPC Request Error - {method_name}Code: {code}, "
+                   f"Message: {msg}{ip_info}")
+        
         if is_exc and self.verbose:
             logging.exception(log_msg)
         else:
             logging.info(log_msg)
+            
         return {
             'jsonrpc': "2.0",
             'error': {'code': code, 'message': msg},

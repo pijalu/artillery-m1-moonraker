@@ -168,9 +168,16 @@ class KlippyAPI(APITransport):
             filename = filename[1:]
         # Escape existing double quotes in the file name
         filename = filename.replace("\"", "\\\"")
+        script_prepare =  f'DIY_PREPARE GCODE_MACRO_A="{gcode_macro_A}"'
         script = f'DIY_START FILENAME="{filename}" GCODE_MACRO_A="{gcode_macro_A}"'
+
         if wait_klippy_started:
             await self.klippy.wait_started()
+
+        # Prepare
+        await self.run_gcode(script_prepare)
+        
+        # Run
         return await self.run_gcode(script)
 
     async def pause_print(

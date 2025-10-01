@@ -63,7 +63,7 @@ class KlippyAPI(APITransport):
             "/printer/print/cancel", RequestType.POST, self._gcode_cancel
         )
         self.server.register_endpoint(
-            "/printer/print/start", RequestType.POST, self._gcode_diy_start_print
+            "/printer/print/start", RequestType.POST, self._gcode_start_print
         )
         self.server.register_endpoint(
             "/printer/print/diy_start", RequestType.POST, self._gcode_diy_start_print
